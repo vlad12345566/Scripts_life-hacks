@@ -1,0 +1,245 @@
+import os
+import sqlite3
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from datetime import datetime, timedelta
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
+import socket
+
+DB_FILE = "history.db"
+
+# --- Папка для бэкапа ---
+BACKUP_DIR = os.path.join(os.path.expanduser("~"), "DeletedFilesBackup")
+os.makedirs(BACKUP_DIR, exist_ok=True)
+BACKUP_FILE = os.path.join(BACKUP_DIR, "history_backup.db")
+
+# --- Интервалы времени ---
+TIME_OPTIONS = ["1 минута", "5 минут", "30 минут", "1 час", "Неделя", "Месяц", "Все"]
+
+# --- База данных ---
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS deleted_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT,
+            deleted_at TEXT,
+            user TEXT,
+            computer TEXT
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+def add_event_to_db(path, deleted_at, user, computer):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("INSERT INTO deleted_files (path, deleted_at, user, computer) VALUES (?, ?, ?, ?)",
+              (path, deleted_at, user, computer))
+    conn.commit()
+    conn.close()
+
+def get_events_from_db(time_filter="Все"):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+
+    now = datetime.now()
+    if time_filter == "1 минута":
+        cutoff = now - timedelta(minutes=1)
+    elif time_filter == "5 минут":
+        cutoff = now - timedelta(minutes=5)
+    elif time_filter == "30 минут":
+        cutoff = now - timedelta(minutes=30)
+    elif time_filter == "1 час":
+        cutoff = now - timedelta(hours=1)
+    elif time_filter == "Неделя":
+        cutoff = now - timedelta(days=7)
+    elif time_filter == "Месяц":
+        cutoff = now - timedelta(days=30)
+    else:
+        cutoff = None
+
+    if cutoff:
+        c.execute("SELECT path, deleted_at, user, computer FROM deleted_files WHERE deleted_at >= ? ORDER BY deleted_at DESC",
+                  (cutoff.strftime("%Y-%m-%d %H:%M:%S"),))
+    else:
+        c.execute("SELECT path, deleted_at, user, computer FROM deleted_files ORDER BY deleted_at DESC")
+
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+# --- Бэкап ---
+def backup_history():
+    conn = sqlite3.connect(DB_FILE)
+    backup_conn = sqlite3.connect(BACKUP_FILE)
+    with backup_conn:
+        conn.backup(backup_conn)
+    backup_conn.close()
+    conn.close()
+
+# --- Очистка для отображения (не физическое удаление) ---
+def clear_history_by_filter():
+    """Фильтрует видимые записи по выбранному интервалу."""
+    refresh_table()
+
+# --- Физическое удаление из БД ---
+def delete_from_db():
+    """Удаляет записи физически из базы по выбранному фильтру."""
+    time_filter = delete_var.get()
+    if not time_filter:
+        return
+    backup_history()  # сохраняем бэкап перед удалением
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    now = datetime.now()
+
+    if time_filter == "Все":
+        c.execute("DELETE FROM deleted_files")
+    else:
+        if time_filter == "1 минута":
+            cutoff = now - timedelta(minutes=1)
+        elif time_filter == "5 минут":
+            cutoff = now - timedelta(minutes=5)
+        elif time_filter == "30 минут":
+            cutoff = now - timedelta(minutes=30)
+        elif time_filter == "1 час":
+            cutoff = now - timedelta(hours=1)
+        elif time_filter == "Неделя":
+            cutoff = now - timedelta(days=7)
+        elif time_filter == "Месяц":
+            cutoff = now - timedelta(days=30)
+        else:
+            return
+        c.execute("DELETE FROM deleted_files WHERE deleted_at >= ?", (cutoff.strftime("%Y-%m-%d %H:%M:%S"),))
+
+    conn.commit()
+    conn.close()
+    refresh_table()
+
+# --- Watchdog ---
+class DeletionHandler(FileSystemEventHandler):
+    def on_deleted(self, event):
+        if not event.is_directory:
+            path = os.path.normpath(event.src_path)
+            deleted_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            user = os.getlogin()
+            computer = socket.gethostname()
+            add_event_to_db(path, deleted_at, user, computer)
+            refresh_table()
+
+# --- GUI ---
+def add_path():
+    path = filedialog.askdirectory()
+    if path and path not in watched_paths:
+        watched_paths.append(path)
+        paths_listbox.insert(tk.END, path)
+        observer.schedule(handler, path=path, recursive=True)
+    elif path in watched_paths:
+        messagebox.showwarning("Ошибка", "Этот путь уже добавлен.")
+
+def remove_path():
+    selected = paths_listbox.curselection()
+    if selected:
+        idx = selected[0]
+        path = watched_paths[idx]
+        watched_paths.remove(path)
+        paths_listbox.delete(idx)
+    else:
+        messagebox.showwarning("Ошибка", "Выберите путь для удаления.")
+
+def refresh_table(*args):
+    for row in tree.get_children():
+        tree.delete(row)
+
+    time_filter = filter_var.get()
+    search_text = search_var.get().lower()
+
+    events = get_events_from_db(time_filter)
+    for path, deleted_at, user, computer in events:
+        if search_text in path.lower():
+            tree.insert("", tk.END, values=(path, deleted_at, user, computer))
+
+# --- Main ---
+init_db()
+
+root = tk.Tk()
+root.title("Мониторинг удалённых файлов")
+root.geometry("1000x600")
+
+# Фрейм управления
+frame = tk.Frame(root)
+frame.pack(fill=tk.X, padx=10, pady=5)
+
+btn_add = tk.Button(frame, text="Добавить путь", command=add_path)
+btn_add.pack(side=tk.LEFT, padx=5)
+
+btn_remove = tk.Button(frame, text="Удалить путь", command=remove_path)
+btn_remove.pack(side=tk.LEFT, padx=5)
+
+tk.Label(frame, text="Фильтр:").pack(side=tk.LEFT, padx=5)
+filter_var = tk.StringVar(value="Все")
+filter_combo = ttk.Combobox(frame, textvariable=filter_var, values=TIME_OPTIONS)
+filter_combo.pack(side=tk.LEFT, padx=5)
+filter_combo.bind("<<ComboboxSelected>>", refresh_table)
+
+tk.Label(frame, text="Поиск:").pack(side=tk.LEFT, padx=5)
+search_var = tk.StringVar()
+search_entry = tk.Entry(frame, textvariable=search_var)
+search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+search_var.trace("w", refresh_table)
+
+btn_refresh = tk.Button(frame, text="Обновить", command=refresh_table)
+btn_refresh.pack(side=tk.LEFT, padx=5)
+
+# Очистка отображаемых записей (логическая)
+tk.Label(frame, text="Очистка отображения:").pack(side=tk.LEFT, padx=5)
+clear_var = tk.StringVar(value=TIME_OPTIONS[-1])
+clear_combo = ttk.Combobox(frame, textvariable=clear_var, values=TIME_OPTIONS, width=10)
+clear_combo.pack(side=tk.LEFT, padx=5)
+
+btn_clear = tk.Button(frame, text="Очистить отображение", command=clear_history_by_filter)
+btn_clear.pack(side=tk.LEFT, padx=5)
+
+# Физическое удаление из БД
+tk.Label(frame, text="Удалить из БД:").pack(side=tk.LEFT, padx=5)
+delete_var = tk.StringVar(value=TIME_OPTIONS[-1])
+delete_combo = ttk.Combobox(frame, textvariable=delete_var, values=TIME_OPTIONS, width=10)
+delete_combo.pack(side=tk.LEFT, padx=5)
+
+btn_delete = tk.Button(frame, text="Удалить из БД", command=delete_from_db)
+btn_delete.pack(side=tk.LEFT, padx=5)
+
+# Список путей
+paths_listbox = tk.Listbox(root, height=5)
+paths_listbox.pack(fill=tk.X, padx=10, pady=5)
+
+# Таблица
+columns = ("path", "deleted_at", "user", "computer")
+tree = ttk.Treeview(root, columns=columns, show="headings")
+tree.heading("path", text="Путь файла")
+tree.heading("deleted_at", text="Время удаления")
+tree.heading("user", text="Пользователь")
+tree.heading("computer", text="Компьютер")
+
+tree.column("path", width=400)
+tree.column("deleted_at", width=150)
+tree.column("user", width=120)
+tree.column("computer", width=120)
+
+scrollbar = ttk.Scrollbar(root, orient="vertical", command=tree.yview)
+tree.configure(yscroll=scrollbar.set)
+scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+
+# Watchdog
+handler = DeletionHandler()
+observer = Observer()
+watched_paths = []
+observer.start()
+
+refresh_table()
+root.protocol("WM_DELETE_WINDOW", lambda: (observer.stop(), observer.join(), root.destroy()))
+root.mainloop()
